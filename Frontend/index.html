@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CloudWise: Cloud Cost Advisor</title>
+<style>
+:root{--bg:#121316;--card:#1b1d21;--line:#2e3137;--text:#e8e8e6;--mute:#9a9da3;--green:#10b981;--amber:#f59e0b;--red:#f87171}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+header,main,footer{max-width:960px;margin:auto;padding:16px}
+header{display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+header b{font-size:20px;color:var(--green);margin-right:auto}
+a{color:var(--green)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+label{display:block;color:var(--mute);font-size:13px}
+input,select,textarea{width:100%;padding:8px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;font:inherit}
+input[type=checkbox]{width:auto;margin-right:6px}
+button{background:var(--green);color:#06281d;border:0;border-radius:6px;padding:8px 14px;font-weight:600;cursor:pointer;margin:8px 8px 0 0}
+button.alt{background:var(--line);color:var(--text)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+svg{width:100%;height:auto}
+svg text{fill:var(--mute);font-size:11px}
+#msg{color:var(--red);min-height:22px}
+footer,.mute{color:var(--mute);font-size:12px}
+@media print{
+  :root{--bg:#fff;--card:#fff;--text:#000;--mute:#444;--line:#ccc}
+  header,footer,form,button,#msg{display:none!important}
+}
+</style>
+</head>
+<body>
+<header>
+  <b>CloudWise</b>
+  <a href="/">Advisor</a>
+  <a href="/#saved">Saved</a>
+  <a href="/#how">How we decide</a>
+  <a href="/#account">Account</a>
+</header>
+<main>
+  <div id="msg" role="alert"></div>
+  <div id="view"></div>
+</main>
+<footer id="foot">Checking backend…</footer>
+
+<script>
+const API_BASE = 'https://YOUR-BACKEND.vercel.app';
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const inr = n => '₹' + Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+let user = null;
+try { user = JSON.parse(localStorage.getItem('cw_user')); } catch {}
+
+async function api(path, method = 'GET', body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (user) headers['x-user-id'] = user.userId;
+  let res;
+  try {
+    res = await fetch(API_BASE + path, { method, headers, body: body && JSON.stringify(body) });
+  } catch { throw new Error('Cannot reach the backend. Please try again.'); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+const run = fn => async (...args) => {
+  $('msg').textContent = '';
+  try { await fn(...args); } catch (e) { $('msg').textContent = e.message; }
+};
+
+const table = (head, rows) => `<table><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${
+  rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
+
+function chart(series, unit) {
+  const W = 900, H = 240, L = 70, B = 20;
+  const n = series[0].data.length;
+  const max = Math.max(1, ...series.flatMap(s => s.data));
+  const x = i => L + (i + .5) * (W - L) / n;
+  const y = v => H - B - v / max * (H - B - 15);
+  const marks = series.map(s => s.bar
+    ? s.data.map((v, i) => `<rect x="${x(i) - 10}" y="${y(v)}" width="20" height="${H - B - y(v)}" fill="${s.color}"/>`).join('')
+    : `<polyline fill="none" stroke="${s.color}" stroke-width="2.5" points="${s.data.map((v, i) => `${x(i)},${y(v)}`).join(' ')}"/>`).join('');
+  const ticks = series[0].data.map((_, i) => i % (n > 24 ? 6 : 2) ? '' :
+    `<text x="${x(i)}" y="${H - 4}" text-anchor="middle">${n > 24 ? i + 1 : i}</text>`).join('');
+  return `<svg viewBox="0 0 ${W} ${H}">${marks}${ticks}
+    <text x="0" y="12">${unit(max)}</text><text x="0" y="${H - B}">0</text></svg>
+    <div>${series.map(s => `<span style="color:${s.color}">■ ${s.name}</span>`).join(' &nbsp; ')}</div>`;
+}
+
+function report(r, title) {
+  const rec = r.recommendation, c = r.costs, m = r.mixedPlan;
+  const row = (name, x) => [name, inr(x.compute), inr(x.storage), inr(x.transfer), `<b>${inr(x.total)}</b>`];
+  const sim = (name, s) => `<div class="card"><h3>Elasticity: ${name}</h3>
+    ${chart([
+      { name: 'Needed', data: s.needed, color: '#10b981', bar: true },
+      { name: 'Ready', data: s.serving, color: '#e8a0ff' },
+      { name: 'Fixed for peak', data: s.needed.map(() => s.fixed), color: '#f59e0b' }
+    ], v => v + ' inst.')}
+    <p>Over-provisioning waste: <b>${s.wastePct}%</b> · Compute saved by scaling: <b>${inr(s.moneySaved)}/month</b></p>
+    ${s.breaches.length
+      ? table(['SLA breach hour', 'Needed', 'Ready', 'Over full capacity?'],
+          s.breaches.map(b => [b.hour + ':00', b.needed, b.serving, b.overloaded ? 'Yes' : 'No']))
+      : '<p>No SLA breaches.</p>'}</div>`;
+  return `<div class="card"><h2>${esc(title)}</h2>
+      <h3>${rec.serviceModel} on ${rec.deploymentModel} cloud</h3>
+      <p>${esc(rec.serviceReason)}</p><p>${esc(rec.deploymentReason)}</p></div>
+    <div class="card"><h3>Monthly cost (30 days)</h3>
+      ${table(['Option', 'Compute', 'Storage', 'Transfer', 'Total'], [
+        row(`IaaS on-demand (${c.iaasOnDemand.size})`, c.iaasOnDemand),
+        row(`IaaS reserved (${c.iaasReserved.instances} × ${c.iaasReserved.size})`, c.iaasReserved),
+        row('PaaS', c.paas),
+        row('SaaS', c.saas),
+        row(`On-premise (${c.onPremise.servers} server)`, c.onPremise),
+        row(`Mixed: ${m.reservedInstances} reserved ${m.size} + on-demand`, m)
+      ])}</div>
+    ${sim(`IaaS (${r.elasticity.iaas.size})`, r.elasticity.iaas)}
+    ${sim('PaaS', r.elasticity.paas)}
+    <div class="card"><h3>Break-even: cumulative cost by month</h3>
+      ${chart([
+        { name: 'Cheapest cloud', data: r.breakEven.series.map(p => p.cloud), color: '#10b981' },
+        { name: 'On-premise', data: r.breakEven.series.map(p => p.onPremise), color: '#f59e0b' }
+      ], inr)}
+      <p>${r.breakEven.month
+        ? `On-premise becomes cheaper in month ${r.breakEven.month}.`
+        : `On-premise is not cheaper within ${r.breakEven.series.length} months.`}</p></div>
+    <button onclick="print()">Export PDF</button>`;
+}
+
+async function advisor() {
+  const check = (id, text) => `<label><input type="checkbox" id="${id}">${text}</label>`;
+  const field = (id, text, val) => `<label>${text}<input id="${id}" type="number" min="0" value="${val}" required></label>`;
+  $('view').innerHTML = `<form id="f" class="card">
+    <div class="grid">
+      <label>Scenario name<input id="name" maxlength="80" value="My workload"></label>
+      ${field('users', 'Users', 500)}${field('storageGb', 'Storage (GB)', 100)}${field('dataOutGb', 'Data out (GB/month)', 50)}
+      <label>Traffic template<select id="tpl"><option value="">Custom</option></select></label>
+      <label>IaaS VM size<select id="vmSize"><option value="auto">Cheapest</option><option>small</option><option>medium</option><option>large</option></select></label>
+    </div>
+    <label>24 hourly values in req/s, from 0:00<textarea id="traffic" rows="2" required></textarea></label>
+    <div class="grid">${check('needsOsControl', 'Needs OS-level control')}${check('dataOnCampus', 'Data must stay on campus')}${check('sharedWithInstitutions', 'Shared between institutions')}</div>
+    <button>Estimate</button><button type="button" id="save" class="alt">Save scenario</button>
+  </form><div id="out"></div>`;
+  $('traffic').value = Array(24).fill(100).join(', ');
+
+  const input = () => {
+    const d = { vmSize: $('vmSize').value };
+    ['users', 'storageGb', 'dataOutGb'].forEach(k => d[k] = Number($(k).value));
+    ['needsOsControl', 'dataOnCampus', 'sharedWithInstitutions'].forEach(k => d[k] = $(k).checked);
+    d.traffic = $('traffic').value.split(/[\s,]+/).filter(Boolean).map(Number);
+    if (d.traffic.length !== 24 || d.traffic.some(v => !(v >= 0)))
+      throw new Error(`Enter exactly 24 non-negative numbers (found ${d.traffic.length}).`);
+    return d;
+  };
+  $('f').onsubmit = run(async e => {
+    e.preventDefault();
+    $('out').textContent = 'Calculating…';
+    try { $('out').innerHTML = report(await api('/api/estimate', 'POST', input()), $('name').value); }
+    catch (err) { $('out').textContent = ''; throw err; }
+  });
+  $('save').onclick = run(async () => {
+    if (!user) throw new Error('Log in under Account to save scenarios.');
+    const s = await api('/api/scenarios', 'POST', { name: $('name').value, input: input() });
+    location.href = s.sharePath;
+  });
+
+  const templates = await api('/api/templates');
+  Object.keys(templates).forEach(k => $('tpl').add(new Option(k.replace('-', ' '), k)));
+  $('tpl').onchange = () => {
+    if ($('tpl').value) $('traffic').value = templates[$('tpl').value].join(', ');
+  };
+}
+
+async function saved() {
+  if (!user) return $('view').innerHTML = '<div class="card">Please <a href="/#account">log in</a> to see saved scenarios.</div>';
+  const [list, events] = await Promise.all([api('/api/scenarios'), api('/api/events')]);
+  const opts = list.map(s => `<option value="${s._id}">${esc(s.name)}</option>`).join('');
+  $('view').innerHTML = `<div class="card"><h3>Saved scenarios</h3>
+      ${table(['Name', 'Tenant', 'Share link', ''], list.map(s => [
+        esc(s.name), esc(s.tenantKey), `<a href="/scenario/${s._id}">Open</a>`,
+        `<button class="alt" data-del="${s._id}">Delete</button>`]))}</div>
+    <div class="card"><h3>Compare two scenarios</h3>
+      <div class="grid"><select id="a">${opts}</select><select id="b">${opts}</select></div>
+      <button id="cmp">Compare</button><div id="out"></div></div>
+    <div class="card"><h3>Audit log</h3>
+      ${table(['When', 'Action', 'Scenario', 'By'], events.map(e =>
+        [new Date(e.createdAt).toLocaleString(), e.action, esc(e.scenarioName), esc(e.by)]))}</div>`;
+  if (list[1]) $('b').selectedIndex = 1;
+
+  document.querySelectorAll('[data-del]').forEach(btn => btn.onclick = run(async () => {
+    if (!confirm('Delete this scenario?')) return;
+    await api('/api/scenarios/' + btn.dataset.del, 'DELETE');
+    await saved();
+  }));
+  $('cmp').onclick = run(async () => {
+    if ($('a').value === $('b').value) throw new Error('Pick two different scenarios.');
+    const [a, b] = await api(`/api/compare?a=${$('a').value}&b=${$('b').value}`);
+    const row = (label, f) => [label, f(a.result), f(b.result)];
+    $('out').innerHTML = table(['', esc(a.name), esc(b.name)], [
+      row('Service model', r => r.recommendation.serviceModel),
+      row('Deployment', r => r.recommendation.deploymentModel),
+      ...[['IaaS on-demand', 'iaasOnDemand'], ['IaaS reserved', 'iaasReserved'], ['PaaS', 'paas'], ['SaaS', 'saas'], ['On-premise', 'onPremise']]
+        .map(([label, k]) => row(label, r => inr(r.costs[k].total))),
+      row('Mixed plan', r => inr(r.mixedPlan.total)),
+      row('IaaS waste', r => r.elasticity.iaas.wastePct + '%'),
+      row('IaaS breach hours', r => r.elasticity.iaas.breaches.length),
+      row('Break-even month', r => r.breakEven.month ?? 'None')
+    ]);
+  });
+}
+
+async function how() {
+  const rules = await api('/api/rules');
+  $('view').innerHTML = `<div class="card"><h2>How we decide</h2><ol>${rules.map(r => `<li>${esc(r)}</li>`).join('')}</ol></div>`;
+}
+
+function account() {
+  if (user) {
+    $('view').innerHTML = `<div class="card"><p>Signed in as <b>${esc(user.name)}</b> (${esc(user.role)})</p><button id="out">Log out</button></div>`;
+    $('out').onclick = () => { localStorage.removeItem('cw_user'); user = null; account(); };
+    return;
+  }
+  $('view').innerHTML = `<form id="f" class="card">
+    <label>Email<input id="email" type="email" required></label>
+    <label>Password<input id="password" type="password" required></label>
+    <button>Log in</button>
+    <details><summary>Demo Accounts</summary>
+      <button type="button" class="alt" data-demo="admin">Use Admin</button>
+      <button type="button" class="alt" data-demo="tenant">Use Tenant</button>
+    </details></form>`;
+  document.querySelectorAll('[data-demo]').forEach(b => b.onclick = () => {
+    $('email').value = b.dataset.demo + '@cloudwise.demo';
+    $('password').value = 'demo1234';
+  });
+  $('f').onsubmit = run(async e => {
+    e.preventDefault();
+    user = await api('/api/auth/login', 'POST', { email: $('email').value, password: $('password').value });
+    localStorage.setItem('cw_user', JSON.stringify(user));
+    location.hash = 'saved';
+  });
+}
+
+const route = run(async () => {
+  const id = location.pathname.match(/^\/scenario\/([a-f0-9]{24})$/i)?.[1];
+  if (id && !location.hash) {
+    $('view').textContent = 'Loading scenario…';
+    try {
+      const s = await api('/api/scenarios/' + id);
+      $('view').innerHTML = report(s.result, s.name);
+    } catch (e) { $('view').textContent = ''; throw e; }
+    return;
+  }
+  const pages = { '#saved': saved, '#how': how, '#account': account };
+  await (pages[location.hash] || advisor)();
+});
+window.onhashchange = route;
+route();
+
+api('/health')
+  .then(h => $('foot').textContent = `Problem ${h.problem} · Roll ${h.roll_no} · DB ${h.dbState}`)
+  .catch(() => $('foot').textContent = 'Backend unreachable');
+</script>
+</body>
+</html>

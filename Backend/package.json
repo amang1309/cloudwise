@@ -1,0 +1,15 @@
+{
+  "name": "cloudwise-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "engines": { "node": ">=20.6" },
+  "scripts": {
+    "start": "node --env-file=.env -e \"require('./api/index.js').listen(3000)\""
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "mongoose": "^8.9.0"
+  }
+}
